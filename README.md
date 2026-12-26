@@ -164,10 +164,9 @@ clients use `-server_key` and the proxy redirects between hosts. A redirect
 to a host with a different server key fails server authentication, because
 the client pins one server public key.
 
-Key authentication can be combined with HTTP Basic Auth or OAuth2. The HTTP
-credentials go to the front proxy and the X25519 handshake runs after the
-WebSocket upgrade. `-handshake_timeout` on huproxyclient sets the deadline
-for that handshake (default 10s).
+The key handshake combines with every other credential, see
+[Authentication](#authentication). `-handshake_timeout` on huproxyclient sets
+the deadline for the handshake (default 10s).
 
 ## Running
 
@@ -234,6 +233,70 @@ ssh -o 'ProxyCommand=./huproxyclient -insecure_conn wss://proxy.example.com/prox
 
 To close sessions after a maximum length, start huproxy with `-max_session`,
 for example `-max_session 12h`.
+
+## Authentication
+
+huproxy checks one credential itself, the X25519 key handshake. The proxy in
+front of it checks every other one, before the request reaches huproxy.
+
+| Credential | huproxyclient flags | Server side | Checked |
+| --- | --- | --- | --- |
+| TLS client certificate | `-cert` with `-key` | nginx `ssl_verify_client on` | by the front proxy, at the TLS handshake |
+| Password | `-auth`, or `-auth=@file` | nginx `auth_basic` | by the front proxy, at the WebSocket upgrade |
+| OAuth2 token | `-token`, `-token=@file`, or `-token_cmd` | an `auth_request` location that validates the token | by the front proxy, at the WebSocket upgrade |
+| X25519 key | `-x25519_key` with `-server_key` | huproxy `-x25519_key` with `-authorized_keys` | by huproxy, after the WebSocket upgrade |
+
+### Combining credentials
+
+Any of them can be used alone or together with any other. They are checked in
+the order of the table, and the first one that fails ends the connection, so
+a client that fails one check never reaches the ones after it.
+
+| Client lacks | huproxyclient exits with | Stopped by |
+| --- | --- | --- |
+| The client certificate | a TLS error, for example `remote error: tls: certificate required` | the front proxy, before any HTTP |
+| The password or the token | an HTTP error, for example `HTTP error: 401 Unauthorized` | the front proxy |
+| The X25519 key | `close 1008 (policy violation): authentication failed` | huproxy, before the destination is dialed |
+
+Each credential covers something the others do not.
+
+* The password and the token are sent to the front proxy on every
+  connection, so the URL has to be `wss://` to keep them secret.
+* The client certificate is proven to the front proxy without being sent.
+* The key is never sent, and it encrypts the tunnel up to huproxy. The other
+  three are checked at the front proxy, and nothing after it looks at them.
+
+With `-user_header` set, the session log names the user the front proxy
+authenticated and the key label, for example `user "thomas" key "alice"`.
+The user is whatever the front proxy put in that header.
+
+Some rules are easy to get wrong.
+
+* `-auth`, `-token` and `-token_cmd` all set the HTTP `Authorization`
+  header, so only one of them is sent. `-token` replaces `-auth`, and
+  `-token_cmd` replaces `-token`. Giving both `-token` and `-token_cmd` is
+  an error.
+* `-auth=@file` and `-token=@file` refuse a file that group or others can
+  read, write or run, so keep it at mode `0600` like a private key.
+* A client certificate is only presented when the front proxy asks for one.
+  A front proxy that requires one refuses a client without `-cert` and
+  `-key` at the TLS handshake.
+* `-insecure_conn` turns off the check of the server's certificate, so the
+  password or the token can be read by whatever answers instead. The key
+  handshake still authenticates huproxy, because the client pins its public
+  key.
+* A redirect is followed with the same credentials. The host it goes to has
+  to accept them, and has to hold the same server key.
+* A client with a key cannot connect to an huproxy started without
+  `-x25519_key`. It exits with `Key handshake failed: invalid handshake
+  reply`.
+* Without `-x25519_key`, huproxy authenticates nobody. If the front proxy
+  authenticates nobody either, anyone who can reach the URL can connect to
+  any destination that `-allow` permits.
+* huproxy refuses every request that carries an `Origin` header, which
+  browsers send with each WebSocket. A web page therefore cannot open a
+  tunnel, even in a browser that holds a client certificate. huproxyclient
+  sends no `Origin` header and is not affected.
 
 ## Building and container images
 
