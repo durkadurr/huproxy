@@ -127,7 +127,7 @@ jobs:
             export GOOS="${target%/*}" GOARCH="${target#*/}"
             package="huproxy-${TAG}-${GOOS}-${GOARCH}"
             mkdir -p "$dist/$package"
-            for command in huproxy huproxyclient; do
+            for command in huproxy huproxyclient huproxy-keygen; do
               binary="$dist/$package/$command"
               if [[ "$GOOS" == windows ]]; then
                 binary="$binary.exe"

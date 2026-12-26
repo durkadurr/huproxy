@@ -5,6 +5,7 @@ RUN mkdir /app
 RUN go mod download
 RUN CGO_ENABLED=0 GOOS=linux go build -a -o /app ./cmd/huproxy
 RUN CGO_ENABLED=0 GOOS=linux go build -a -o /app ./cmd/huproxyclient
+RUN CGO_ENABLED=0 GOOS=linux go build -a -o /app ./cmd/huproxy-keygen
 
 FROM alpine:latest
 WORKDIR /
