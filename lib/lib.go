@@ -66,7 +66,7 @@ func buildVersion() string {
 
 // File2WS copies everything from the reader into the websocket,
 // stopping on error or context cancellation.
-func File2WS(ctx context.Context, cancel func(), src io.Reader, dst *websocket.Conn) error {
+func File2WS(ctx context.Context, cancel func(), src io.Reader, dst MessageConn) error {
 	defer cancel()
 	for {
 		if ctx.Err() != nil {
