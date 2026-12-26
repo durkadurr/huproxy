@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,9 +44,13 @@ var (
 	url              = flag.String("url", "proxy", "Path to listen to.")
 	maxSession       = flag.Duration("max_session", 0, "Maximum session length. 0 for no limit.")
 	userHeader       = flag.String("user_header", "", "HTTP header with the user name to log, set by an authenticating proxy in front.")
+	x25519KeyFile    = flag.String("x25519_key", "", "X25519 private key file. Enables key authentication and tunnel encryption.")
+	authorizedFile   = flag.String("authorized_keys", "", "File of authorized client public keys, one base64 key per line with an optional label.")
 
-	allowed  = destinations{}
-	upgrader websocket.Upgrader
+	allowed    = destinations{}
+	serverKey  *ecdh.PrivateKey
+	clientKeys huproxy.AuthorizedKeys
+	upgrader   websocket.Upgrader
 )
 
 type destination struct {
@@ -209,13 +214,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 
 // sessionName describes a session for logging. Header values are quoted,
 // since they come from the client unless a proxy in front replaces them.
-func sessionName(r *http.Request, host, port string) string {
+func sessionName(r *http.Request, host, port, identity string) string {
 	s := "from " + r.RemoteAddr
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		s += fmt.Sprintf(" (X-Forwarded-For %q)", xff)
 	}
 	if *userHeader != "" {
 		s += fmt.Sprintf(" user %q", r.Header.Get(*userHeader))
+	}
+	if identity != "" {
+		s += fmt.Sprintf(" key %q", identity)
 	}
 	return s + fmt.Sprintf(" to %q:%q", host, port)
 }
@@ -247,6 +255,21 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	var mc huproxy.MessageConn = conn
+	identity := ""
+	if serverKey != nil {
+		secure, label, err := huproxy.ServerHandshake(conn, serverKey, clientKeys, *handshakeTimeout)
+		if err != nil {
+			log.Warningf("Key handshake failed from %s: %v", r.RemoteAddr, err)
+			conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "authentication failed"),
+				time.Now().Add(*writeTimeout))
+			return
+		}
+		mc = secure
+		identity = label
+	}
+
 	s, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), *dialTimeout)
 	if err != nil {
 		log.Warningf("Failed to connect to %q:%q: %v", host, port, err)
@@ -254,7 +277,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.Close()
 
-	session := sessionName(r, host, port)
+	session := sessionName(r, host, port, identity)
 	log.Infof("Session %s started", session)
 	start := time.Now()
 	var toDest int64
@@ -282,7 +305,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 		// Unblocks the read from the server below.
 		defer s.Close()
 		for {
-			mt, r, err := conn.NextReader()
+			mt, r, err := mc.NextReader()
 			if websocket.IsCloseError(err,
 				websocket.CloseNormalClosure,   // Normal.
 				websocket.CloseAbnormalClosure, // OpenSSH killed proxy client.
@@ -309,7 +332,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	// server -> websocket
 	// TODO: NextWriter() seems to be broken.
-	if err := huproxy.File2WS(ctx, cancel, fromDest, conn); err == io.EOF {
+	if err := huproxy.File2WS(ctx, cancel, fromDest, mc); err == io.EOF {
 		if err := conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
 			time.Now().Add(*writeTimeout)); err == websocket.ErrCloseSent {
@@ -328,6 +351,22 @@ func main() {
 	if *version {
 		fmt.Println(huproxy.Version)
 		return
+	}
+
+	if (*x25519KeyFile == "") != (*authorizedFile == "") {
+		log.Fatal("-x25519_key and -authorized_keys must be set together")
+	}
+	if *x25519KeyFile != "" {
+		var err error
+		serverKey, err = huproxy.LoadPrivateKey(*x25519KeyFile)
+		if err != nil {
+			log.Fatalf("Loading server key: %v", err)
+		}
+		clientKeys, err = huproxy.LoadAuthorizedKeys(*authorizedFile)
+		if err != nil {
+			log.Fatalf("Loading authorized keys: %v", err)
+		}
+		log.Infof("Client key authentication enabled (%d authorized keys)", len(clientKeys))
 	}
 
 	upgrader = websocket.Upgrader{
