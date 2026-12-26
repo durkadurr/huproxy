@@ -41,14 +41,17 @@ import (
 )
 
 var (
-	writeTimeout = flag.Duration("write_timeout", 10*time.Second, "Write timeout")
-	basicAuth    = flag.String("auth", "", "HTTP Basic Auth in @<filename> or <username>:<password> format.")
-	oauthToken   = flag.String("token", "", "OAuth2 authentication token in @<filename> or JSON web token format.")
-	tokenCmd     = flag.String("token_cmd", "", "Command that prints the OAuth2 authentication token. Run through the shell.")
-	certFile     = flag.String("cert", "", "Certificate Auth File")
-	keyFile      = flag.String("key", "", "Certificate Key File")
-	verbose      = flag.Bool("verbose", false, "Verbose.")
-	insecure     = flag.Bool("insecure_conn", false, "Skip certificate validation")
+	writeTimeout     = flag.Duration("write_timeout", 10*time.Second, "Write timeout")
+	basicAuth        = flag.String("auth", "", "HTTP Basic Auth in @<filename> or <username>:<password> format.")
+	oauthToken       = flag.String("token", "", "OAuth2 authentication token in @<filename> or JSON web token format.")
+	tokenCmd         = flag.String("token_cmd", "", "Command that prints the OAuth2 authentication token. Run through the shell.")
+	certFile         = flag.String("cert", "", "Certificate Auth File")
+	keyFile          = flag.String("key", "", "Certificate Key File")
+	x25519KeyFile    = flag.String("x25519_key", "", "X25519 private key file. Enables key authentication and tunnel encryption.")
+	serverKeyFile    = flag.String("server_key", "", "Pinned server X25519 public key file.")
+	handshakeTimeout = flag.Duration("handshake_timeout", 10*time.Second, "Key handshake timeout.")
+	verbose          = flag.Bool("verbose", false, "Verbose.")
+	insecure         = flag.Bool("insecure_conn", false, "Skip certificate validation")
 )
 
 func secretString(s string) (string, error) {
@@ -382,12 +385,32 @@ func main() {
 	}
 	defer conn.Close()
 
+	if (*x25519KeyFile == "") != (*serverKeyFile == "") {
+		log.Fatal("-x25519_key and -server_key must be set together")
+	}
+	var mc huproxy.MessageConn = conn
+	if *x25519KeyFile != "" {
+		priv, err := huproxy.LoadPrivateKey(*x25519KeyFile)
+		if err != nil {
+			log.Fatalf("Loading client key: %v", err)
+		}
+		serverPub, err := huproxy.LoadPublicKey(*serverKeyFile)
+		if err != nil {
+			log.Fatalf("Loading server key: %v", err)
+		}
+		secure, err := huproxy.ClientHandshake(conn, serverPub, priv, *handshakeTimeout)
+		if err != nil {
+			log.Fatalf("Key handshake failed: %v", err)
+		}
+		mc = secure
+	}
+
 	var failed atomic.Bool
 
 	// websocket -> stdout
 	go func() {
 		for {
-			mt, r, err := conn.NextReader()
+			mt, r, err := mc.NextReader()
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 				if failed.Load() {
 					os.Exit(1)
@@ -410,7 +433,7 @@ func main() {
 
 	// stdin -> websocket
 	// TODO: NextWriter() seems to be broken.
-	if err := huproxy.File2WS(ctx, cancel, os.Stdin, conn); err == io.EOF {
+	if err := huproxy.File2WS(ctx, cancel, os.Stdin, mc); err == io.EOF {
 		if err := conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
 			time.Now().Add(*writeTimeout)); err == websocket.ErrCloseSent {
