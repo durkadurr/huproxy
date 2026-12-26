@@ -114,6 +114,61 @@ How a request is compared with the list:
   addresses of the proxy host itself if they are inside it. All of IPv4 and
   all of IPv6 are two destinations, `0.0.0.0/0` and `[::/0]`.
 
+## Client key authentication
+
+huproxy and huproxyclient can authenticate each other with X25519 keypairs
+provisioned before connecting. This does not replace TLS or SSH. It binds
+the client identity to a key held by huproxy itself, and encrypts the tunnel
+between huproxyclient and huproxy with AES-256-GCM. huproxy still decrypts
+and opens plain TCP to the destination.
+
+Generate a keypair for the server and one per client with `huproxy-keygen`:
+
+```bash
+huproxy-keygen -out /etc/huproxy/server
+huproxy-keygen -out ~/.huproxy/client
+```
+
+Each invocation writes `<prefix>.key` (PKCS#8 PEM, mode 0600) and
+`<prefix>.pub` (one line of base64). Copy `client.pub` to the server and
+`server.pub` to the client. Add each allowed client public key to
+`/etc/huproxy/authorized_keys`, one line per key with an optional label.
+
+```bash
+printf '%s alice\n' "$(cat client.pub)" > /etc/huproxy/authorized_keys
+```
+
+Start the server with both flags. It refuses the handshake before dialing
+any destination when the client key is not in `authorized_keys`, and logs
+the label or, when no label is set, an eight-character key fingerprint.
+
+```bash
+huproxy -x25519_key /etc/huproxy/server.key -authorized_keys /etc/huproxy/authorized_keys
+```
+
+Configure the client with its private key and the pinned server public key.
+
+```bash
+ssh -o 'ProxyCommand=./huproxyclient -x25519_key ~/.huproxy/client.key -server_key /etc/huproxy/server.pub wss://proxy.example.com/proxy/%h/%p' shell.example.com
+```
+
+The handshake uses fresh ephemeral X25519 keys on each connection, so
+session traffic stays confidential even if a static private key is later
+stolen. Private key files must have mode 0600 or stricter, since group and
+other read permissions are refused. Keys may also be raw base64 32-byte
+values such as those produced by `wg genkey`, and public keys may be PKIX
+PEM such as those produced by `openssl pkey -pubout`.
+
+All proxy hosts that serve one pool must share the server keypair when
+clients use `-server_key` and the proxy redirects between hosts. A redirect
+to a host with a different server key fails server authentication, because
+the client pins one server public key.
+
+Key authentication can be combined with HTTP Basic Auth or OAuth2. The HTTP
+credentials go to the front proxy and the X25519 handshake runs after the
+WebSocket upgrade. `-handshake_timeout` on huproxyclient sets the deadline
+for that handshake (default 10s).
+
 ## Running
 
 These commands assume that HTTPS is used. If not, then change "wss://"
