@@ -23,7 +23,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const releaseVersion = "v0.1.1"
+var releaseVersion = "v0.1.1"
 
 // The release workflow sets this for tags outside the module's major version.
 var releaseCommit string

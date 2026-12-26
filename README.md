@@ -234,3 +234,46 @@ ssh -o 'ProxyCommand=./huproxyclient -insecure_conn wss://proxy.example.com/prox
 
 To close sessions after a maximum length, start huproxy with `-max_session`,
 for example `-max_session 12h`.
+
+## Building and container images
+
+`make build` builds `bin/huproxy`, `bin/huproxyclient`, and
+`bin/huproxy-keygen`. `make check` checks formatting, runs `go vet`, and
+runs the test suite. `make test` and `make lint` are available separately.
+
+The image is named `huproxy` and tagged `YYYY.MM.DD-<short commit>`, and the
+binaries report that tag as their version. `REGISTRY` and `OWNER` are empty
+by default, so `make docker-build` only creates a local image. Set them to
+push. `PROJECT`, `VERSION`, and `PLATFORM` can be overridden the same way.
+
+```bash
+make docker-tag      # print the image name
+make docker-build    # build the local image huproxy:<tag>
+make docker-push REGISTRY=ghcr.io OWNER=<your name>   # build and push
+make docker-run      # run it on 127.0.0.1:8086
+```
+
+`docker-build` and `docker-push` refuse a dirty working tree, because the
+tag names the committed code. Set `ALLOW_DIRTY=1` to override that check.
+The runtime image is distroless and runs as UID 65532 (`nonroot`), with
+`/huproxy`, `/huproxyclient`, and `/huproxy-keygen` at the root. Arguments
+after the image name replace the default command, which listens on
+`0.0.0.0:8086`, so pass `-listen` whenever you pass other flags.
+
+Key files mounted into the container must be readable by UID 65532. For
+example, `chown 65532:65532 /etc/huproxy/server.key` with mode `0600`, and
+mount `/etc/huproxy` read-only. The image contains an empty `/etc/huproxy`
+owned by that user, so a named volume mounted there can be filled by the
+image's own `huproxy-keygen`. When the owner of a mounted file cannot be
+changed, run an init step as UID 65532 that copies the keys into a writable
+volume.
+
+```bash
+docker run --rm -p 127.0.0.1:8086:8086 \
+  -v /etc/huproxy:/etc/huproxy:ro \
+  "$(make docker-tag)" \
+  -listen 0.0.0.0:8086 \
+  -x25519_key /etc/huproxy/server.key \
+  -authorized_keys /etc/huproxy/authorized_keys
+```
+
